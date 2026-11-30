@@ -90,6 +90,54 @@ def calculate_EFR(output):
         print(f"Error calculating EFR: {e}")
         return np.nan, None, None, None, None
 
+def Gaussian(n, fs, var_w1=0.03**2 / 3, var_w3=0.03**2 / 3, var_w5=0.03**2 / 3, mean_uV=0.0,
+             band=(68, 1350), seed=None):
+    """
+    Band-limited Gaussian noise N(mean, var) for the three wave components: one independent noise trace per wave,
+    each with its own variance (var_w1, var_w3, var_w5). The traces are independent, so the variances add up in
+    the sum.
+
+    Example: Gaussian(n, fs, var_w1=1e-4, var_w3=3e-4, var_w5=5e-4)
+
+    Parameters:
+    -----------
+    n : int
+        Number of samples of every noise trace
+    fs : float
+        Sampling frequency [Hz]
+    var_w1, var_w3, var_w5 : float, optional
+        Variance of the noise of wave I, III and V [uV^2]. The default 0.03**2 / 3 for each makes the sum of the
+        three 0.03 uV (30 nV) RMS, the residual noise of the averaged recordings (sqrt of var_RN in fmpi.ipynb).
+        For ONE sweep of an average of N sweeps multiply the variances by N (default 0.03**2 / 3 each)
+    mean_uV : float or sequence of 3 floats, optional
+        Mean of the noise [uV], one value = the same for all three, or (w1, w3, w5). The band-pass has no DC, so
+        this is only an offset added to the trace; leave it at 0 for noise (default 0)
+    band : tuple of 2 floats, optional
+        (low, high) [Hz] the noise is limited to, the pass band of the recordings (default (68, 1350))
+    seed : int or None, optional
+        Seed of the random generator; None = different noise every call (default None)
+
+    Returns:
+    --------
+    (3 x n) array of noise [V], row 0 = w1, row 1 = w3, row 2 = w5
+    """
+
+    var = np.array([var_w1, var_w3, var_w5], dtype=float)
+    mean = np.broadcast_to(np.asarray(mean_uV, dtype=float), (3,))
+    f = np.fft.rfftfreq(n, 1 / fs)
+    keep = (f >= band[0]) & (f <= band[1])
+    if not keep.any():
+        raise ValueError(f'no frequency bin of n={n}, fs={fs:g} Hz falls inside band={band}')
+
+    # white Gaussian noise, everything outside the band removed in the frequency domain
+    X = np.fft.rfft(np.random.default_rng(seed).standard_normal((3, n)), axis=1)
+    X[:, ~keep] = 0
+    noise = np.fft.irfft(X, n, axis=1)
+
+    # unit-variance white noise keeps a fraction 2 * keep.sum() / n of its variance in the band -> unit variance
+    noise /= np.sqrt(2 * keep.sum() / n)
+    return (noise * np.sqrt(var)[:, None] + mean[:, None]) * 1e-6          # uV -> V
+
 def run_easy_model(carrier_freq=4000, poles_profile='Flat00', show_plots=True, save_results=False, stim='click',
                    stim_kwargs=None):
     """
@@ -325,7 +373,8 @@ def run_easy_model(carrier_freq=4000, poles_profile='Flat00', show_plots=True, s
     return result_dict
 
 def abr_convolution_split(output, click_onset=0.03, fMod=110, window=None, dur=None,
-                          latencies=(0.0, 0.0e-3, 0.0e-3, 0.0e-3), show_plots=True, single_click=False):
+                          latencies=(0.0, 0.0e-3, 0.0e-3, 0.0e-3), show_plots=True, single_click=False,
+                          noise_var=None, seed=42):
     """
     Same as abr_convolution_click, but the inhibition of the CN and IC is split off (by the model itself,
     ic_cn2018.splitNuclei) and timed separately:
@@ -361,12 +410,19 @@ def abr_convolution_split(output, click_onset=0.03, fMod=110, window=None, dur=N
     single_click : bool, optional
         True = the delta train holds only the first click, whatever fMod is, so every response runs on for
         the whole of dur instead of being overlapped by the next click (default False)
+    noise_var : tuple of 3 floats or None, optional
+        (var_w1, var_w3, var_w5) [uV^2]: variance of the Gaussian noise (see Gaussian) of wave I, III and V. The
+        three independent noise traces are added to the Wave_func, so 'total' then holds Wave_func + noise and
+        'total_clean' the Wave_func without noise. None = no noise (default None)
+    seed : int or None, optional
+        Seed of the noise, so it is the same every run (default 42)
 
     Returns:
     --------
     dict with 'unit_responses', 'rate_functions', 'convolved' (one array per component 'I', 'III+', 'V+',
-    'III-', 'V-'), 'delta_train' and 'total' (= Wave_func, 2xN arrays, row 0 = time [s]), 'latencies' and
-    'fs' (upsampled sampling frequency [Hz])
+    'III-', 'V-'), 'delta_train' and 'total' (= Wave_func, + noise if noise_var is given, 2xN arrays, row 0 =
+    time [s]), 'total_clean' (Wave_func without noise, same as 'total' when there is no noise), 'noise'
+    (3xN array [V], rows = w1, w3, w5; None without noise), 'latencies' and 'fs' (upsampled sampling frequency [Hz])
     """
 
     if isinstance(output, (list, tuple)):
@@ -439,6 +495,15 @@ def abr_convolution_split(output, click_onset=0.03, fMod=110, window=None, dur=N
 
     # Wave_func = sum of the five convolved components
     total = np.vstack([t, sum(convolved[name][1] for name in convolved)])
+    total_clean = total
+
+    # Gaussian noise of wave I, III and V (independent, own variance each), added to the Wave_func
+    noise = None
+    if noise_var is not None:
+        if len(noise_var) != 3:
+            raise ValueError('noise_var must be (var_w1, var_w3, var_w5)')
+        noise = Gaussian(n, fs, *noise_var, seed=seed)
+        total = np.vstack([t, total_clean[1] + noise.sum(axis=0)])
 
     if show_plots:
         fig, axes = plt.subplots(4, 1, figsize=(10, 13))
@@ -471,7 +536,10 @@ def abr_convolution_split(output, click_onset=0.03, fMod=110, window=None, dur=N
         axes[2].legend()
         axes[2].grid(True)
 
-        axes[3].plot(total[0], total[1] * 1e6, label='Wave_func (sum of the five components)')
+        axes[3].plot(total[0], total[1] * 1e6,
+                     label='Wave_func + noise' if noise is not None else 'Wave_func (sum of the five components)')
+        if noise is not None:
+            axes[3].plot(total_clean[0], total_clean[1] * 1e6, color='k', linewidth=0.8, label='Wave_func without noise')
         axes[3].set_xlim(0.0,0.04)
         axes[3].set_xlabel('Time (s)')
         axes[3].set_ylabel('Amplitude (uV)')
@@ -490,10 +558,10 @@ def abr_convolution_split(output, click_onset=0.03, fMod=110, window=None, dur=N
 
     return {'unit_responses': unit_responses, 'delta_train': delta_train,
             'rate_functions': rate_functions, 'convolved': convolved, 'total': total,
-            'latencies': tuple(latencies), 'fs': fs}
+            'total_clean': total_clean, 'noise': noise, 'latencies': tuple(latencies), 'fs': fs}
 
 def frequency_runner(stim='click', values=None, latencies=(0.0, 1.7e-3, 4.3e-3, 7e-3), click_onset=0.03, dur=0.04,
-                     poles_profile='Flat00', show_plots=True):
+                     poles_profile='Flat00', show_plots=True, noise_var=None, seed=42):
     """
     Runs run_easy_model once for every entry of values, puts each model output through abr_convolution_split
     and overlays the resulting Wave_func(t) curves (x = time, y = amplitude), one curve per value. The colour
@@ -526,6 +594,11 @@ def frequency_runner(stim='click', values=None, latencies=(0.0, 1.7e-3, 4.3e-3, 
         Name of poles profile folder in ./Poles/ directory (default 'Flat00')
     show_plots : bool, optional
         Plot the curves and save them as 'frequency_runner_<stim>.png' (default True)
+    noise_var : tuple of 3 floats or None, optional
+        (var_w1, var_w3, var_w5) [uV^2], passed to abr_convolution_split: Gaussian noise added to every curve.
+        The same seed is used for every value, so all curves get the same noise. None = no noise (default None)
+    seed : int or None, optional
+        Seed of the noise (default 42)
 
     Returns:
     --------
@@ -552,7 +625,8 @@ def frequency_runner(stim='click', values=None, latencies=(0.0, 1.7e-3, 4.3e-3, 
                                  stim=stim, stim_kwargs=kw)
             if run is not None:
                 results.append(abr_convolution_split(run['output'], click_onset=click_onset, dur=dur,
-                                                     latencies=latencies, show_plots=False, single_click=True))
+                                                     latencies=latencies, show_plots=False, single_click=True,
+                                                     noise_var=noise_var, seed=seed))
         if run is None:
             print(log.getvalue())
             raise RuntimeError(f'run_easy_model failed for {name} = {v * scale:g} {unit}')
@@ -582,7 +656,7 @@ def frequency_runner(stim='click', values=None, latencies=(0.0, 1.7e-3, 4.3e-3, 
 
 
 def level_runner(stim='click', values=None, stim_kwargs=None, latencies=(0.0, 1.7e-3, 4.3e-3, 7e-3),
-                 click_onset=0.03, dur=0.04, poles_profile='Flat00', show_plots=True):
+                 click_onset=0.03, dur=0.04, poles_profile='Flat00', show_plots=True, noise_var=None, seed=42):
     """
     Like frequency_runner, but the stimulus stays the same and the level (amplitude) changes: runs
     run_easy_model once for every level in values, puts each model output through abr_convolution_split and
@@ -602,7 +676,7 @@ def level_runner(stim='click', values=None, stim_kwargs=None, latencies=(0.0, 1.
     stim_kwargs : dict or None, optional
         Fixed stimulus parameters, the same for every level (e.g. {'click_dur': 100e-6} or {'fMod': 200});
         'level' is overwritten by values
-    latencies, click_onset, dur, poles_profile, show_plots :
+    latencies, click_onset, dur, poles_profile, show_plots, noise_var, seed :
         Same as in frequency_runner (plot saved as 'level_runner_<stim>.png')
 
     Returns:
@@ -624,7 +698,8 @@ def level_runner(stim='click', values=None, stim_kwargs=None, latencies=(0.0, 1.
                                  stim=stim, stim_kwargs={**fixed, 'level': v})
             if run is not None:
                 results.append(abr_convolution_split(run['output'], click_onset=click_onset, dur=dur,
-                                                     latencies=latencies, show_plots=False, single_click=True))
+                                                     latencies=latencies, show_plots=False, single_click=True,
+                                                     noise_var=noise_var, seed=seed))
         if run is None:
             print(log.getvalue())
             raise RuntimeError(f'run_easy_model failed for {name} = {v:g} {unit}')
@@ -671,11 +746,15 @@ if __name__ == "__main__":
     if results is not None:
         abr_results = abr_convolution_split(results['output'], click_onset=0.03, fMod=55, latencies=(0.0, 3.0e-3, 7.0e-3, 10.0e-3),
                                           single_click=True)
-        '''
-        frequency_runner('chirp', np.linspace(100, 400, 7),
+        
+        # Noise control for both runners: (var_w1, var_w3, var_w5) in uV^2, None = no noise. The default
+        # 0.03**2 / 3 per wave = 0.03 uV RMS in total; multiply by N for one sweep of an average of N sweeps
+        NOISE_VAR = (0.03**2 / 3, 0.03**2 / 3, 0.03**2 / 3)
+        NOISE_SEED = 42
+
+        frequency_runner('click', np.linspace(20e-6, 160e-6, 8),
                          latencies=(0.0, 5e-3, 10e-3, 15e-3),
-                         click_onset=0.03, dur=0.1, show_plots=True)
-        '''
-        level_runner('click', np.linspace(30, 100, 8))
+                         click_onset=0.03, dur=0.1, show_plots=True, noise_var=(0.035**2 / 3, 0.035**2 / 3, 0.035**2 / 3))
+        level_runner('chirp', np.linspace(30, 100, 8), noise_var=(0.045**2 / 3, 0.035**2 / 3, 0.035**2 / 3))
 
 
