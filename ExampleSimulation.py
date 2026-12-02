@@ -726,6 +726,10 @@ def level_runner(stim='click', values=None, stim_kwargs=None, latencies=(0.0, 1.
     return {'stim': stim, 'values': values, 'results': results, 'curves': curves, 't': t}
 
 if __name__ == "__main__":
+    # work from the folder of this file, wherever Python was started: the model loads ./Poles/... relative to the
+    # working directory
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
     # Example usage with different configurations
 
     print("Running easy model with default parameters...")
@@ -744,17 +748,21 @@ if __name__ == "__main__":
         print("\nModel run failed. Please check the error messages above.")
 
     if results is not None:
+        '''
         abr_results = abr_convolution_split(results['output'], click_onset=0.03, fMod=55, latencies=(0.0, 3.0e-3, 7.0e-3, 10.0e-3),
                                           single_click=True)
-        
+        '''
         # Noise control for both runners: (var_w1, var_w3, var_w5) in uV^2, None = no noise. The default
         # 0.03**2 / 3 per wave = 0.03 uV RMS in total; multiply by N for one sweep of an average of N sweeps
         NOISE_VAR = (0.03**2 / 3, 0.03**2 / 3, 0.03**2 / 3)
         NOISE_SEED = 42
-
-        frequency_runner('click', np.linspace(20e-6, 160e-6, 8),
-                         latencies=(0.0, 5e-3, 10e-3, 15e-3),
-                         click_onset=0.03, dur=0.1, show_plots=True, noise_var=(0.035**2 / 3, 0.035**2 / 3, 0.035**2 / 3))
-        level_runner('chirp', np.linspace(30, 100, 8), noise_var=(0.045**2 / 3, 0.035**2 / 3, 0.035**2 / 3))
+        types = ['click','chirp','pip']
+        for t in types:
+            # click: click durations [s]; pip / chirp: fMod [Hz] (keep it above ~29 Hz so the stimulus fits the window)
+            values = np.linspace(20e-6, 160e-6, 8) if t == 'click' else np.linspace(100, 400, 7)
+            frequency_runner(t, values,
+                            latencies=(0.0, 5e-3, 10e-3, 15e-3),
+                            click_onset=0.03, dur=0.1, show_plots=True, noise_var=(0.035**2 / 3, 0.035**2 / 3, 0.035**2 / 3))
+            level_runner(t, np.linspace(30, 100, 8), noise_var=(0.045**2 / 3, 0.035**2 / 3, 0.035**2 / 3))
 
 

@@ -14,6 +14,7 @@ as two colour-mapped tables side by side.
 Usage: py model_fmpi_stats.py      (2 x 8 model runs, ~15 s each)
 """
 
+import os
 from fractions import Fraction
 
 import matplotlib.pyplot as plt
@@ -22,11 +23,6 @@ import pandas as pd
 from matplotlib.colors import ListedColormap, LogNorm
 from scipy import signal, stats
 from ExampleSimulation import Gaussian, frequency_runner, level_runner
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# Cleaning data
-# ---------------------------------------------------------------------------------------------------------------------
 
 def downsample(amp, fs, fs_new=8000):
     """Step 1: resample to fs_new [Hz], anti-aliased and zero phase. Integer ratios (the 48 kHz recordings) use
@@ -55,9 +51,6 @@ def sweep(x, fs, period=2002 / 48000, dur=0.020):
     return np.stack([x[s:s + L] for s in starts]), np.arange(L) / fs * 1000
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# FMPI, one function per section of fmpi.ipynb; sweeps = (N, P) array of one condition
-# ---------------------------------------------------------------------------------------------------------------------
 
 def mean_sweep(sweeps):
     """Mean over sweeps: one value per time step."""
@@ -145,11 +138,13 @@ def snr(sweeps, t_ms, win=(2, 17)):
     return np.sqrt(np.mean(mean**2) / np.mean(var / n))
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Model through frequency_runner / level_runner
-# ---------------------------------------------------------------------------------------------------------------------
-
 STAGES = {'I': ['I'], 'III': ['III+', 'III-'], 'V': ['V+', 'V-']}      # abr_convolution_split components per stage
+
+
+def fmt_p(v):
+    """Full p-value, 3 significant digits (scientific notation below 1e-4, e.g. 2.35e-12). p = 0 means it fell below
+    the smallest number a float can hold (~1e-308), so it is written as '<1e-308'."""
+    return '<1e-308' if v == 0 else f'{v:.3g}'
 
 
 def simulate(runner='level', stim='click', values=None, **runner_kw):
@@ -192,14 +187,15 @@ def plot_fmpi(p, S, title, snr_lim=(1, 10), p_lim=(1e-3, 1)):
     Two colour-mapped tables side by side, SNR (blue) and FMPI p-value (orange): rows = runner values, columns =
     stages, the value printed in every cell. Log colour scales with fixed limits (snr_lim, p_lim; values outside get
     the end colour), so the figures of different runners compare directly. Dark = strong response in both (high SNR,
-    low p); p < 0.05 in bold, and the line on the p colour bar marks 0.05.
+    low p); p < 0.05 in bold, and the line on the p colour bar marks 0.05. The cells show the full p-value (fmt_p),
+    also below p_lim, where only the colour stops.
     """
     def ramp(name):                                     # one-hue ramp, near-white start cut so every cell is tinted
         return ListedColormap(plt.get_cmap(name)(np.linspace(0.12, 1, 256)))
 
     panels = [(S, snr_lim, ramp('Blues'), 'SNR', lambda v: f'{v:.2f}',
                [1, 1.5, 2, 3, 5, 10], ['1', '1.5', '2', '3', '5', '≥10']),
-              (p, p_lim, ramp('Oranges').reversed(), 'p-value (FMPI)', lambda v: '<0.001' if v < 1e-3 else f'{v:.3f}',
+              (p, p_lim, ramp('Oranges').reversed(), 'p-value (FMPI)', fmt_p,
                [1e-3, 0.01, 0.05, 0.1, 1], ['≤0.001', '0.01', '0.05', '0.1', '1'])]
     fig, axes = plt.subplots(1, 2, figsize=(11, 0.45 * len(S) + 1.8), constrained_layout=True)
     for k, (ax, (df, lim, cmap, name, fmt, ticks, labels)) in enumerate(zip(axes, panels)):
@@ -255,6 +251,7 @@ def model_fmpi(runner='level', stim='click', values=None, noise_var=(0.03**2 / 3
 
     title = f'{runner}_runner, {stim}'
     print(f'\nSNR matrix ({title})\n{S.round(2).to_string()}')
+    print(f'\np-value matrix ({title})\n{p.to_string(float_format=fmt_p)}')
     print(f'Spearman rho(SNR, p) = {stats.spearmanr(S.values.ravel(), p.values.ravel())[0]:.2f}')
     fig = plot_fmpi(p, S, title)
     fig.savefig(f'fmpi_{runner}_runner_{stim}.png', dpi=150, bbox_inches='tight')
@@ -262,10 +259,141 @@ def model_fmpi(runner='level', stim='click', values=None, noise_var=(0.03**2 / 3
     return {'p': p, 'F': F, 'snr': S, 'fig': fig}
 
 
+def plot_grid(df, kind, title, snr_lim=(1, 10), p_lim=(1e-3, 1)):
+    """
+    ONE colour-mapped table of the ABR, kind = 'snr' (blue) or 'p' (FMPI p-value, orange): rows = stimulus level,
+    columns = frequency (click duration / fMod), the value printed in every cell. Same colours, limits and labels as
+    plot_fmpi (p < 0.05 in bold, the line on the p colour bar marks 0.05), so it compares directly with its ABR column.
+    """
+    def ramp(name):                                     # one-hue ramp, near-white start cut so every cell is tinted
+        return ListedColormap(plt.get_cmap(name)(np.linspace(0.12, 1, 256)))
+
+    if kind == 'snr':
+        lim, cmap, name, fmt = snr_lim, ramp('Blues'), 'SNR', lambda v: f'{v:.2f}'
+        ticks, labels = [1, 1.5, 2, 3, 5, 10], ['1', '1.5', '2', '3', '5', '≥10']
+    else:
+        lim, cmap, name, fmt = p_lim, ramp('Oranges').reversed(), 'p-value (FMPI)', fmt_p
+        ticks, labels = [1e-3, 0.01, 0.05, 0.1, 1], ['≤0.001', '0.01', '0.05', '0.1', '1']
+
+    fig, ax = plt.subplots(figsize=(1.0 * df.shape[1] + 2.5, 0.5 * df.shape[0] + 1.8), constrained_layout=True)
+    norm = LogNorm(*lim, clip=True)
+    vals = np.clip(df.values.astype(float), *lim)
+    mesh = ax.pcolormesh(vals, norm=norm, cmap=cmap, edgecolors='white', linewidth=2)
+    for (i, j), v in np.ndenumerate(df.values):
+        r, g, b, _ = cmap(norm(vals[i, j]))
+        ax.text(j + 0.5, i + 0.5, fmt(v), ha='center', va='center', fontsize=9,
+                color='white' if 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5 else '#0b0b0b',
+                fontweight='bold' if kind == 'p' and v < 0.05 else 'normal')
+    ax.set_xticks(np.arange(df.shape[1]) + 0.5, [f'{v:g}' for v in df.columns])
+    ax.set_yticks(np.arange(df.shape[0]) + 0.5, [f'{v:g}' for v in df.index])
+    ax.invert_yaxis()                                   # lowest level on top, as in plot_fmpi
+    ax.xaxis.tick_top()
+    ax.xaxis.set_label_position('top')
+    ax.tick_params(length=0)
+    ax.set_xlabel(df.columns.name)
+    ax.set_ylabel(df.index.name)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    cb = fig.colorbar(mesh, ax=ax)
+    cb.set_ticks(ticks, labels=labels)
+    cb.ax.minorticks_off()
+    cb.outline.set_visible(False)
+    if kind == 'p':
+        cb.ax.axhline(0.05, color='#0b0b0b', linewidth=1.5)  # p = 0.05 on the p colour bar
+    fig.suptitle(f'ABR {name}, {title}')
+    return fig
+
+
+def model_fmpi_grid(stim='click', freqs=None, levels=None, noise_var=(0.03**2 / 3,) * 3, n_sweeps=2000, seed=42,
+                    out_dir='wave_stats', **runner_kw):
+    """
+    FMPI p-value and SNR of the ABR for every combination of frequency and level. For every value of freqs (click
+    duration [s] for 'click', fMod [Hz] for 'pip' / 'chirp', as in frequency_runner) level_runner runs every value of
+    levels [dB SPL] with that frequency fixed, so len(freqs) x len(levels) model runs (~15 s each). Sweeps, noise and
+    statistics are the same as model_fmpi (model_sweeps, fmpi, snr); the same noise (seed) in every cell. Prints the
+    SNR and p-value matrices of the ABR and plots them as two separate tables (plot_grid), saved as
+    'fmpi_grid_<stim>_snr.png' and 'fmpi_grid_<stim>_p.png'.
+
+    The same SNR and p-value matrices are also made for every single wave (I, III, V, each with its own noise
+    noise_var[k]), 2 analyses x 3 waves = 6 matrices per stimulus, printed and saved in out_dir as
+    '{type}_{analysis}_{wave_num}_{var_magnitude}.csv': type = stim, analysis = 'snr' or 'p', wave_num = 1, 3 or 5,
+    var_magnitude = noise_var of that wave [uV^2] (3 significant digits, e.g. 7.5e-05). Rows = levels, columns = freqs;
+    plot one with '3-D visualiser.py'.
+
+    freqs, levels : array-like or None, e.g. np.linspace(...). None = the defaults of frequency_runner / level_runner
+    out_dir : folder of the wave matrices, made if it does not exist (default 'wave_stats')
+    runner_kw : go to level_runner (latencies, click_onset, dur, stim_kwargs for other fixed stimulus settings, ...)
+    Returns dict with 'p', 'F', 'snr' (ABR DataFrames, rows = levels, columns = freqs), 'waves' ({name: DataFrame} of
+    the 6 wave matrices, name as the file name), 'fig_snr' and 'fig_p'
+    """
+    key = 'click_dur' if stim == 'click' else 'fMod'
+    if freqs is None:
+        freqs = np.linspace(20e-6, 160e-6, 8) if stim == 'click' else np.linspace(100, 400, 7)
+    freqs = np.asarray(freqs, dtype=float)
+    fixed = runner_kw.pop('stim_kwargs', None) or {}
+
+    grid = []                                           # grid[j][i][stage] = result of freqs[j], levels[i]
+    for j, f in enumerate(freqs):
+        print(f"\n{key} = {f * 1e6 if stim == 'click' else f:g} {'us' if stim == 'click' else 'Hz'} "
+              f"({j + 1}/{len(freqs)})")
+        levels, clean, fs = simulate('level', stim, levels, stim_kwargs={**fixed, key: f}, **runner_kw)
+        col = []
+        for i in range(len(levels)):                    # all stages at once: the ABR noise stays the same as before
+            sweeps, t_ms = model_sweeps({s: x[i] for s, x in clean.items()}, fs, noise_var, n_sweeps, seed)
+            col.append({s: {**fmpi(x, t_ms), 'SNR': snr(x, t_ms)} for s, x in sweeps.items()})
+        grid.append(col)
+
+    index = pd.Index(levels, name='level (dB SPL)')
+    columns = (pd.Index(np.round(freqs * 1e6, 2), name='click_dur (us)') if stim == 'click'
+               else pd.Index(freqs, name='fMod (Hz)'))
+
+    def table(stage, k):                                # rows = levels, columns = freqs
+        return pd.DataFrame([[grid[j][i][stage][k] for j in range(len(freqs))] for i in range(len(levels))],
+                            index=index, columns=columns)
+
+    p, F, S = (table('ABR', k) for k in ('p', 'F', 'SNR'))
+
+    title = f'level x {key}, {stim}'
+    print(f'\nSNR matrix ({title})\n{S.round(2).to_string()}')
+    print(f'\np-value matrix ({title})\n{p.to_string(float_format=fmt_p)}')
+    fig_snr, fig_p = plot_grid(S, 'snr', title), plot_grid(p, 'p', title)
+    fig_snr.savefig(f'fmpi_grid_{stim}_snr.png', dpi=150, bbox_inches='tight')
+    fig_p.savefig(f'fmpi_grid_{stim}_p.png', dpi=150, bbox_inches='tight')
+    print(f"Plots saved as 'fmpi_grid_{stim}_snr.png' and 'fmpi_grid_{stim}_p.png'")
+
+    # SNR and p-value matrices of every single wave, saved as {type}_{analysis}_{wave_num}_{var_magnitude}.csv
+    os.makedirs(out_dir, exist_ok=True)
+    waves = {}
+    for k, (stage, num) in enumerate((('I', 1), ('III', 3), ('V', 5))):
+        for analysis, field in (('snr', 'SNR'), ('p', 'p')):
+            name = f'{stim}_{analysis}_{num}_{noise_var[k]:.3g}'
+            waves[name] = table(stage, field)
+            waves[name].to_csv(os.path.join(out_dir, f'{name}.csv'))
+            values = waves[name].round(2).to_string() if analysis == 'snr' else waves[name].to_string(float_format=fmt_p)
+            print(f'\n{name} (wave {stage}, {title})\n{values}')
+    print(f"Wave matrices saved in '{out_dir}': {', '.join(waves)}")
+    return {'p': p, 'F': F, 'snr': S, 'waves': waves, 'fig_snr': fig_snr, 'fig_p': fig_p}
+
+
 if __name__ == '__main__':
+    # work from the folder of this file, wherever Python was started: the model loads ./Poles/... relative to the
+    # working directory, and the plots are saved next to this file
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    '''
     # same runner settings as the main of ExampleSimulation
-    freq = model_fmpi('frequency', 'click', np.linspace(20e-6, 160e-6, 8), noise_var=(0.035**2 / 3,) * 3,
+    freq = model_fmpi('frequency', 'click', np.linspace(20e-6, 160e-6, 8), noise_var=(0.015**2 / 3,) * 3,
                       latencies=(0.0, 5e-3, 10e-3, 15e-3), click_onset=0.03, dur=0.1)
-    level = model_fmpi('level', 'chirp', np.linspace(30, 100, 8),
-                       noise_var=(0.045**2 / 3, 0.035**2 / 3, 0.035**2 / 3))
+    level = model_fmpi('level', 'click', np.linspace(30, 100, 8),
+                       noise_var=(0.005**2 / 3, 0.005**2 / 3, 0.005**2 / 3))
+    '''
+    # every click duration x every level, ABR only, with the settings of the frequency call above
+    # (8 x 8 = 64 model runs, ~16 min)
+    types = ['click', 'chirp', 'pip']
+    for t in types:
+        # click: click durations [s]; pip / chirp: fMod [Hz] (keep it above ~29 Hz so the stimulus fits the window)
+        freqs = np.linspace(20e-6, 160e-6, 8) if t == 'click' else np.linspace(100, 400, 7)
+        grid = model_fmpi_grid(t, freqs, np.linspace(30, 100, 8),
+                            noise_var=(0.015**2 / 3,) * 3, latencies=(0.0, 5e-3, 10e-3, 15e-3), click_onset=0.03,
+                            dur=0.1)
     plt.show()
+
